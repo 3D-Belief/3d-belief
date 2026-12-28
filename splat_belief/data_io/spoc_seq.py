@@ -4,6 +4,7 @@ from typing import TYPE_CHECKING, List, Optional, Tuple, Union
 
 import numpy as np
 import time
+import warnings
 import torch
 import torch.nn.functional as F
 from torch.utils.data import Dataset
@@ -128,6 +129,20 @@ class SPOCDatasetSeq(Dataset):
             poses_npz = scene_path / "all_poses.npz"
             pose_dir = scene_path / "pose"
 
+            # prefer the exact float32 depth (depth/frame_XXXX_raw.npy, metres)
+            raw_dir = scene_path / "depth"
+            raw_files = sorted(raw_dir.glob("frame_*_raw.npy")) if raw_dir.is_dir() else []
+            if rgb_path.exists() and raw_files and pose_dir.is_dir():
+                pose_files = sorted([p for p in pose_dir.glob("*.npy") if p.is_file()])
+                if len(pose_files) == len(raw_files):
+                    self.len += len(pose_files)
+                    self.scene_path_list.append(scene_path)
+                    self.rgb_paths.append(str(rgb_path))
+                    self.depth_paths.append(str(raw_dir))
+                    self.pose_lists.append([str(p) for p in pose_files])
+                    self.num_frames_per_scene.append(len(pose_files))
+                    continue
+
             # prefer the npz-style (rgb_trajectory.mp4 + all_depths.npz + all_poses.npz)
             if rgb_path.exists() and depth_npz.exists() and poses_npz.exists():
                 poses_arr = self._load_npz_poses(str(poses_npz))
@@ -193,6 +208,21 @@ class SPOCDatasetSeq(Dataset):
             raise RuntimeError(f"Failed to open video: {path}")
         return cap
 
+    _warned_mp4_depth = False
+
+    def _warn_mp4_depth(self, depth_path: str):
+        """Warn once that 8-bit depth videos do not carry an absolute scale."""
+        if self._warned_mp4_depth:
+            return
+        self._warned_mp4_depth = True
+        warnings.warn(
+            f"{depth_path}: depth comes from an 8-bit video, whose per-scene scale is "
+            "unknown; it is divided by depth_scale, which assumes millimetres. Ship "
+            "depth/frame_XXXX_raw.npy beside it for exact metric depth.",
+            RuntimeWarning,
+            stacklevel=3,
+        )
+
     def _read_rgb_depth_from_video(self, rgb_path: str, depth_path: str, frame_id: int):
         # rgb_path and depth_path are strings pointing to mp4 videos
         cap_rgb = self._get_cap(rgb_path)
@@ -217,6 +247,7 @@ class SPOCDatasetSeq(Dataset):
         ok, dframe = cap_depth.read()
         if not ok or dframe is None:
             raise RuntimeError(f"Failed to read depth frame {frame_id} from {depth_path}")
+        self._warn_mp4_depth(depth_path)
         dframe = dframe.astype(np.float32) / float(self.depth_scale)
         # if depth has 3 channels, take first channel
         if dframe.ndim == 3:
@@ -270,13 +301,20 @@ class SPOCDatasetSeq(Dataset):
             antialias=True,
         )[0]
 
-        # read depth: either mp4 or npz
-        if depth_path.endswith('.mp4'):
+        # read depth: a per-frame float32 .npy directory, an mp4, or an npz stack
+        depth_dir = Path(depth_path)
+        if depth_dir.is_dir():
+            raw_file = depth_dir / f"frame_{int(frame_id):04d}_raw.npy"
+            depth = torch.tensor(
+                np.load(raw_file).astype(np.float32), dtype=torch.float32
+            ).unsqueeze(0)
+        elif depth_path.endswith('.mp4'):
             cap_depth = self._get_cap(depth_path)
             cap_depth.set(cv2.CAP_PROP_POS_FRAMES, int(frame_id))
             ok, dframe = cap_depth.read()
             if not ok or dframe is None:
                 raise RuntimeError(f"Failed to read depth frame {frame_id} from {depth_path}")
+            self._warn_mp4_depth(depth_path)
             dframe = dframe.astype(np.float32) / float(self.depth_scale)
             if dframe.ndim == 3:
                 depth_single = dframe[..., 0]
